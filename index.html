@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PlotCheck Meenachil</title>
+<link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+<style>
+:root{--ink:#132f2c;--bg:#f3f7f5;--river:#0f6e8c;--line:#c5d6d0}
+*{box-sizing:border-box}
+body{margin:0;font:16px/1.5 system-ui,sans-serif;color:var(--ink);background:var(--bg);display:grid;grid-template-columns:1fr 400px;height:100vh}
+#map{height:100%}
+aside{overflow:auto;padding:20px;border-left:4px solid var(--river)}
+h1{margin:0;font:700 28px Georgia,serif}
+input,button{font:inherit;padding:8px;border:1px solid var(--line);border-radius:4px;width:100%;margin-top:6px}
+button{background:var(--river);color:#fff;cursor:pointer}
+.r{border-left:10px solid #8a9693;padding:6px 12px;margin:12px 0;background:#fff}
+.red{border-color:#b3261e}.amber{border-color:#d68a00}.green{border-color:#2e7d4f}
+small{display:block;color:#52706a}
+@media(max-width:760px){body{display:block;height:auto}#map{height:55vh}}
+@media print{body{display:block}#map,button,input{display:none}}
+</style>
+</head>
+<body>
+<div id="map"></div>
+<aside>
+<h1>PlotCheck</h1>
+<p>Click a plot on the map to screen it before you buy.</p>
+<input id="survey" placeholder="Block and survey no., e.g. 12-345/6" aria-label="Block and survey number">
+<button id="go" disabled>Check this plot</button>
+<div id="out" aria-live="polite"></div>
+<h3>Ask the seller for</h3>
+<ul><li>Title deed and prior deeds</li><li>Encumbrance certificate</li><li>Possession certificate</li><li>Latest land tax receipt</li><li>Location sketch from the village office</li></ul>
+<button onclick="print()">Save report as PDF</button>
+<small>Screening tool only, not legal or engineering advice. No warning does not mean a plot is safe. Data: OpenStreetMap, Open-Meteo (Copernicus 90 m elevation).</small>
+</aside>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+<script>
+// ===== YOUR LOCAL DATA: fill these in =====
+const DATA_BANK = [];   // survey numbers listed in the data bank, e.g. ["12-345/6"]
+const DATA_BANK_AREA = "";   // e.g. "Name of panchayat"
+const FLOODED = [];     // places locals say flooded: {lat:9.71, lon:76.68, note:"2018, about 1 m"}
+// ==========================================
+
+const map = L.map('map').setView([9.7118, 76.6828], 13);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'© OpenStreetMap contributors'}).addTo(map);
+FLOODED.forEach(f=>L.circleMarker([f.lat,f.lon],{color:'#b3261e'}).bindTooltip(f.note).addTo(map));
+
+const $=id=>document.getElementById(id);
+let spot, marker;
+map.on('click',e=>{
+  spot=e.latlng;
+  marker ? marker.setLatLng(spot) : marker=L.marker(spot).addTo(map);
+  $('go').disabled=false;
+  $('out').textContent='';
+});
+
+async function elevations(pts){
+  const r=await fetch(`https://api.open-meteo.com/v1/elevation?latitude=${pts.map(p=>p[0]).join()}&longitude=${pts.map(p=>p[1]).join()}`);
+  if(!r.ok) throw Error('elevation');
+  return (await r.json()).elevation;
+}
+
+// nearest mapped river or stream within 1.5 km
+async function nearestWater(p){
+  const q=`[out:json][timeout:25];way["waterway"~"^(river|stream)$"](around:1500,${p.lat},${p.lng});out geom;`;
+  const r=await fetch('https://overpass-api.de/api/interpreter',{method:'POST',body:new URLSearchParams({data:q})});
+  if(!r.ok) throw Error('water');
+  const k=111320, c=Math.cos(p.lat*Math.PI/180);
+  let best=null;
+  for(const w of (await r.json()).elements){
+    const g=w.geometry.map(n=>[(n.lon-p.lng)*k*c,(n.lat-p.lat)*k]);
+    for(let i=1;i<g.length;i++){
+      const [ax,ay]=g[i-1], dx=g[i][0]-ax, dy=g[i][1]-ay;
+      const t=Math.max(0,Math.min(1,-(ax*dx+ay*dy)/(dx*dx+dy*dy||1)));
+      const x=ax+t*dx, y=ay+t*dy, d=Math.hypot(x,y);
+      if(!best||d<best.d) best={d,lat:p.lat+y/k,lon:p.lng+x/(k*c)};
+    }
+  }
+  return best;
+}
+
+function card(level,title,text){
+  const d=document.createElement('div'); d.className='r '+level;
+  const b=document.createElement('strong'); b.textContent=title;
+  const s=document.createElement('div'); s.textContent=text;
+  d.append(b,s); $('out').append(d);
+}
+
+async function flood(p){
+  const near=FLOODED.find(f=>map.distance(p,[f.lat,f.lon])<200);
+  if(near) return card('red','Flood: reported nearby',near.note);
+  try{
+    const w=await nearestWater(p);
+    if(!w) return card('','Flood: no conclusion','No mapped river or stream within 1.5 km. Small drains may be missing. Ask neighbours.');
+    const [here,there]=await elevations([[p.lat,p.lng],[w.lat,w.lon]]);
+    const h=here-there, d=Math.round(w.d);
+    const level = d<150&&h<5 ? 'red' : d<400&&h<10 ? 'amber' : 'green';
+    const label={red:'higher concern',amber:'check carefully',green:'no warning from this test'}[level];
+        const rel=Math.round(h), height=rel===0 ? 'about level with it' : `about ${Math.abs(rel)} m ${rel>0?'above':'below'} it`;
+    card(level,'Flood: '+label,`Water about ${d} m away. Plot is ${height} (rough estimate).`);
+  }catch{ card('','Flood: could not check','The map data did not load. Wait a minute and try again.'); }
+}
+
+async function slope(p){
+  const m=100, a=m/111320, o=a/Math.cos(p.lat*Math.PI/180);
+  try{
+    const [n,s,e,w]=await elevations([[p.lat+a,p.lng],[p.lat-a,p.lng],[p.lat,p.lng+o],[p.lat,p.lng-o]]);
+    const deg=Math.round(Math.atan(Math.hypot((n-s)/(2*m),(e-w)/(2*m)))*180/Math.PI);
+    const level=deg>=20?'red':deg>=10?'amber':'green';
+    card(level,`Slope: about ${deg}°`, level==='green'?'Gentle around this point. Hills further off are not assessed.':'Steep ground. Check the official landslide map and get local advice.');
+  }catch{ card('','Slope: could not check','Elevation data did not load. Try again.'); }
+}
+
+function land(no){
+  if(!no||!DATA_BANK.length) return card('','Paddy/wetland data bank: not checked', no?'No list loaded yet. Confirm at the Krishi Bhavan.':'Enter a survey number, or confirm at the Krishi Bhavan.');
+  const hit=DATA_BANK.includes(no);
+  card(hit?'red':'', hit?'Listed in the data bank':'Not found in our list', `${no}, list for ${DATA_BANK_AREA}. `+(hit?'Building may be restricted. Verify officially.':'Our list may be incomplete. Verify officially.'));
+}
+
+$('go').onclick=async()=>{
+  const p=spot;
+  $('go').disabled=true; $('out').textContent='';
+  card('','Report',`${p.lat.toFixed(5)}, ${p.lng.toFixed(5)} on ${new Date().toLocaleDateString('en-IN')}`);
+  land($('survey').value.trim());
+  await flood(p); await slope(p);
+  $('go').disabled=false;
+};
+</script>
+</body>
+</html>
